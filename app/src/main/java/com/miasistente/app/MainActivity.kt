@@ -490,26 +490,39 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         recognizer.startListening(i)
     }
-    // ---------- Conexión con Gemini ----------
-    private val tools by lazy { PhoneTools(this) }
+        // ---------- Conexión con Gemini ----------
+    private val phone by lazy { PhoneTools(this) }
+    private val extra by lazy { ExtraTools(this, phone) }
+    private val toolDecls: JSONArray by lazy {
+        val all = phone.declarations.getJSONObject(0).getJSONArray("function_declarations")
+        val ex = extra.declarations
+        for (i in 0 until ex.length()) all.put(ex.getJSONObject(i))
+        JSONArray().put(JSONObject().put("function_declarations", all))
+    }
 
     private fun systemNow(): String {
         val now = SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale.getDefault()).format(Date())
         return systemPrompt + " Fecha y hora actuales: $now. " +
             "Puedes controlar el teléfono con las herramientas disponibles: abrir apps, calendario, " +
-            "WhatsApp, llamadas, alarmas, temporizadores, búsquedas y mapas. Úsalas cuando el usuario lo pida " +
-            "y confirma con una frase breve lo que hiciste. Android no permite enviar mensajes ni guardar " +
-            "eventos sin que el usuario pulse el botón final: dile que solo debe confirmar en pantalla. " +
-            "Si falta un dato imprescindible (hora, destinatario o mensaje), pregúntalo antes de actuar."
+            "WhatsApp, SMS, correo, llamadas, alarmas, temporizadores, linterna, volumen, música, clima, " +
+            "búsquedas y mapas. Úsalas cuando el usuario lo pida y confirma con una frase breve lo que hiciste. " +
+            "Android no permite enviar mensajes ni guardar eventos sin que el usuario pulse el botón final: " +
+            "dile que solo debe confirmar en pantalla. " +
+            "Si falta un dato imprescindible (hora, destinatario o mensaje), pregúntalo antes de actuar. " +
+            "Memoria: cuando el usuario te cuente un dato personal duradero (nombre, familia, gustos, hábitos) " +
+            "o te pida que recuerdes algo, usa la herramienta recordar con una frase breve; guarda solo lo que " +
+            "el usuario te diga directamente y nunca contraseñas, números de tarjeta ni datos médicos. " +
+            "Rutinas: si el usuario te pide crear una rutina, usa guardar_rutina con los pasos en lenguaje " +
+            "natural, incluyendo datos concretos como horas o niveles de volumen." +
+            Memory(this).promptBlock()
     }
 
     private fun ask(text: String) {
-        saveKey()
-        val key = keyInput.text.toString().trim()
+        val key = (getSharedPreferences("arthur", MODE_PRIVATE).getString("key", "") ?: "").trim()
         if (key.isBlank()) {
             showTab(2)
             setState(0)
-            Toast.makeText(this, "Falta la API key de Gemini", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "Falta la API key de Gemini (Ajustes, abajo)", Toast.LENGTH_LONG).show()
             return
         }
         history.put(
@@ -524,13 +537,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             var reply = ""
             try {
                 var rounds = 0
-                while (rounds < 5) {
+                while (rounds < 6) {
                     rounds++
                     val body = JSONObject()
                         .put("system_instruction", JSONObject()
                             .put("parts", JSONArray().put(JSONObject().put("text", systemNow()))))
                         .put("contents", history)
-                        .put("tools", tools.declarations)
+                        .put("tools", toolDecls)
                         .put("generationConfig", JSONObject().put("temperature", 0.8))
                     val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
                         .openConnection() as HttpURLConnection
@@ -554,11 +567,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         val p = parts.getJSONObject(i)
                         if (p.has("functionCall")) {
                             val fc = p.getJSONObject("functionCall")
-                            val out = tools.run(fc.getString("name"), fc.optJSONObject("args") ?: JSONObject())
+                            val name = fc.getString("name")
+                            val args = fc.optJSONObject("args") ?: JSONObject()
+                            val out = if (extra.handles(name)) extra.run(name, args) else phone.run(name, args)
                             results.put(
                                 JSONObject().put(
                                     "functionResponse",
-                                    JSONObject().put("name", fc.getString("name")).put("response", out)
+                                    JSONObject().put("name", name).put("response", out)
                                 )
                             )
                         } else if (p.has("text") && !p.optBoolean("thought", false)) {
@@ -586,11 +601,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     }
                 } else {
                     while (history.length() > base) history.remove(history.length() - 1)
-                    tools.pending = null
+                    phone.pending = null
                 }
                 addBubble(reply, false)
-                tools.pending?.let { i ->
-                    tools.pending = null
+                phone.pending?.let { i ->
+                    phone.pending = null
                     handler.postDelayed({
                         try {
                             startActivity(i)
