@@ -490,7 +490,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         recognizer.startListening(i)
     }
-
     // ---------- Conexión con Gemini ----------
     private fun ask(text: String) {
         saveKey()
@@ -510,4 +509,44 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         thread {
             var ok = false
             val reply = try {
-              
+                val body = JSONObject()
+                    .put("system_instruction", JSONObject()
+                        .put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
+                    .put("contents", history)
+                    .put("generationConfig", JSONObject().put("temperature", 0.8))
+                val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                    .openConnection() as HttpURLConnection
+                c.requestMethod = "POST"
+                c.setRequestProperty("Content-Type", "application/json")
+                c.setRequestProperty("x-goog-api-key", key)
+                c.doOutput = true
+                c.outputStream.use { it.write(body.toString().toByteArray()) }
+                ok = c.responseCode in 200..299
+                val raw = (if (ok) c.inputStream else c.errorStream).bufferedReader().readText()
+                if (ok) JSONObject(raw).getJSONArray("candidates").getJSONObject(0)
+                    .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
+                    .getString("text").trim()
+                else "Error ${c.responseCode}: $raw"
+            } catch (e: Exception) {
+                ok = false
+                "Error: ${e.message}"
+            }
+            runOnUiThread {
+                setState(0)
+                if (ok) {
+                    history.put(
+                        JSONObject().put("role", "model")
+                            .put("parts", JSONArray().put(JSONObject().put("text", reply)))
+                    )
+                    if (voiceOn) {
+                        tts.speak(reply.replace("*", "").replace("#", ""), TextToSpeech.QUEUE_FLUSH, null, "arthur")
+                    }
+                } else {
+                    history.remove(history.length() - 1)
+                }
+                addBubble(reply, false)
+            }
+        }
+    }
+}
+    
