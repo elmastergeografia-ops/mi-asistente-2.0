@@ -491,6 +491,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         recognizer.startListening(i)
     }
     // ---------- Conexión con Gemini ----------
+    private val tools by lazy { PhoneTools(this) }
+
+    private fun systemNow(): String {
+        val now = SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale.getDefault()).format(Date())
+        return systemPrompt + " Fecha y hora actuales: $now. " +
+            "Puedes controlar el teléfono con las herramientas disponibles: abrir apps, calendario, " +
+            "WhatsApp, llamadas, alarmas, temporizadores, búsquedas y mapas. Úsalas cuando el usuario lo pida " +
+            "y confirma con una frase breve lo que hiciste. Android no permite enviar mensajes ni guardar " +
+            "eventos sin que el usuario pulse el botón final: dile que solo debe confirmar en pantalla. " +
+            "Si falta un dato imprescindible (hora, destinatario o mensaje), pregúntalo antes de actuar."
+    }
+
     private fun ask(text: String) {
         saveKey()
         val key = keyInput.text.toString().trim()
@@ -504,49 +516,90 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             JSONObject().put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", text)))
         )
+        val base = history.length() - 1
         addBubble(text, true)
         setState(2)
         thread {
             var ok = false
-            val reply = try {
-                val body = JSONObject()
-                    .put("system_instruction", JSONObject()
-                        .put("parts", JSONArray().put(JSONObject().put("text", systemPrompt))))
-                    .put("contents", history)
-                    .put("generationConfig", JSONObject().put("temperature", 0.8))
-                val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
-                    .openConnection() as HttpURLConnection
-                c.requestMethod = "POST"
-                c.setRequestProperty("Content-Type", "application/json")
-                c.setRequestProperty("x-goog-api-key", key)
-                c.doOutput = true
-                c.outputStream.use { it.write(body.toString().toByteArray()) }
-                ok = c.responseCode in 200..299
-                val raw = (if (ok) c.inputStream else c.errorStream).bufferedReader().readText()
-                if (ok) JSONObject(raw).getJSONArray("candidates").getJSONObject(0)
-                    .getJSONObject("content").getJSONArray("parts").getJSONObject(0)
-                    .getString("text").trim()
-                else "Error ${c.responseCode}: $raw"
+            var reply = ""
+            try {
+                var rounds = 0
+                while (rounds < 5) {
+                    rounds++
+                    val body = JSONObject()
+                        .put("system_instruction", JSONObject()
+                            .put("parts", JSONArray().put(JSONObject().put("text", systemNow()))))
+                        .put("contents", history)
+                        .put("tools", tools.declarations)
+                        .put("generationConfig", JSONObject().put("temperature", 0.8))
+                    val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
+                        .openConnection() as HttpURLConnection
+                    c.requestMethod = "POST"
+                    c.setRequestProperty("Content-Type", "application/json")
+                    c.setRequestProperty("x-goog-api-key", key)
+                    c.doOutput = true
+                    c.outputStream.use { it.write(body.toString().toByteArray()) }
+                    val code = c.responseCode
+                    val raw = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                    if (code !in 200..299) {
+                        reply = "Error $code: $raw"
+                        break
+                    }
+                    val content = JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
+                    history.put(content)
+                    val parts = content.optJSONArray("parts") ?: JSONArray()
+                    val results = JSONArray()
+                    val sb = StringBuilder()
+                    for (i in 0 until parts.length()) {
+                        val p = parts.getJSONObject(i)
+                        if (p.has("functionCall")) {
+                            val fc = p.getJSONObject("functionCall")
+                            val out = tools.run(fc.getString("name"), fc.optJSONObject("args") ?: JSONObject())
+                            results.put(
+                                JSONObject().put(
+                                    "functionResponse",
+                                    JSONObject().put("name", fc.getString("name")).put("response", out)
+                                )
+                            )
+                        } else if (p.has("text") && !p.optBoolean("thought", false)) {
+                            sb.append(p.getString("text"))
+                        }
+                    }
+                    if (results.length() == 0) {
+                        reply = sb.toString().trim()
+                        ok = reply.isNotEmpty()
+                        if (!ok) reply = "No obtuve respuesta."
+                        break
+                    }
+                    history.put(JSONObject().put("role", "user").put("parts", results))
+                }
+                if (!ok && reply.isEmpty()) reply = "No logré completar la acción."
             } catch (e: Exception) {
                 ok = false
-                "Error: ${e.message}"
+                reply = "Error: ${e.message}"
             }
             runOnUiThread {
                 setState(0)
                 if (ok) {
-                    history.put(
-                        JSONObject().put("role", "model")
-                            .put("parts", JSONArray().put(JSONObject().put("text", reply)))
-                    )
                     if (voiceOn) {
                         tts.speak(reply.replace("*", "").replace("#", ""), TextToSpeech.QUEUE_FLUSH, null, "arthur")
                     }
                 } else {
-                    history.remove(history.length() - 1)
+                    while (history.length() > base) history.remove(history.length() - 1)
+                    tools.pending = null
                 }
                 addBubble(reply, false)
+                tools.pending?.let { i ->
+                    tools.pending = null
+                    handler.postDelayed({
+                        try {
+                            startActivity(i)
+                        } catch (e: Exception) {
+                            Toast.makeText(this, "No pude abrir la aplicación", Toast.LENGTH_SHORT).show()
+                        }
+                    }, 1800)
+                }
             }
         }
     }
 }
-    
