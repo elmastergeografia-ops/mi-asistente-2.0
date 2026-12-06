@@ -309,7 +309,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             addView(modelInfo)
         }
 
-        pages = listOf(voicePage, chatPage, panelPage)
+                pages = listOf(voicePage, chatPage, PanelView(this, savedKey) { clearChat() })
         val container = FrameLayout(this)
         pages.forEach { container.addView(it, FrameLayout.LayoutParams(-1, -1)) }
 
