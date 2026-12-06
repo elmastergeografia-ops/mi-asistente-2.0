@@ -477,7 +477,11 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     // ---------- Voz ----------
-    private fun listen() {
+        private fun listen() {
+                    if (orb.state == 2) {
+            abortAsk("Petición cancelada.")
+            return
+                    }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
             return
