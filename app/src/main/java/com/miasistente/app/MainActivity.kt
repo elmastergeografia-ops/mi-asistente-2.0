@@ -490,7 +490,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         recognizer.startListening(i)
     }
-        // ---------- Conexión con Gemini ----------
+        
+                    // ---------- Conexión con Gemini ----------
     private val phone by lazy { PhoneTools(this) }
     private val extra by lazy { ExtraTools(this, phone) }
     private val toolDecls: JSONArray by lazy {
@@ -499,6 +500,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         for (i in 0 until ex.length()) all.put(ex.getJSONObject(i))
         JSONArray().put(JSONObject().put("function_declarations", all))
     }
+
+    private var reqId = 0
+    @Volatile private var activeConn: HttpURLConnection? = null
+    private var watchdog: Runnable? = null
 
     private fun systemNow(): String {
         val now = SimpleDateFormat("EEEE d 'de' MMMM 'de' yyyy, HH:mm", Locale.getDefault()).format(Date())
@@ -517,6 +522,28 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Memory(this).promptBlock()
     }
 
+    private fun friendlyError(code: Int, raw: String): String = when (code) {
+        400, 403 -> "Gemini rechazó la petición (código $code). Revise que su API key sea válida. Detalle: ${raw.take(150)}"
+        404 -> "El modelo indicado no existe (código 404). Hay que cambiar el nombre del modelo en el código."
+        429 -> "Se alcanzó el límite de uso de Gemini. Espere un minuto e inténtelo de nuevo."
+        500, 503 -> "Gemini está saturado en este momento. Inténtelo de nuevo en unos segundos."
+        else -> "Error $code: ${raw.take(200)}"
+    }
+
+    private fun abortAsk(msg: String) {
+        reqId++
+        watchdog?.let { handler.removeCallbacks(it) }
+        val c = activeConn
+        if (c != null) {
+            thread {
+                try { c.disconnect() } catch (e: Exception) { }
+            }
+        }
+        phone.pending = null
+        setState(0)
+        addBubble(msg, false)
+    }
+
     private fun ask(text: String) {
         val key = (getSharedPreferences("arthur", MODE_PRIVATE).getString("key", "") ?: "").trim()
         if (key.isBlank()) {
@@ -525,41 +552,56 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             Toast.makeText(this, "Falta la API key de Gemini (Ajustes, abajo)", Toast.LENGTH_LONG).show()
             return
         }
-        history.put(
+        // La conversación se trabaja en una copia y solo se guarda si todo sale bien
+        val convo = JSONArray(history.toString())
+        convo.put(
             JSONObject().put("role", "user")
                 .put("parts", JSONArray().put(JSONObject().put("text", text)))
         )
-        val base = history.length() - 1
         addBubble(text, true)
         setState(2)
+        phone.pending = null
+        val id = ++reqId
+        val wd = Runnable {
+            if (id == reqId) {
+                abortAsk("Arthur tardó demasiado en responder. Revise su conexión e inténtelo de nuevo.")
+            }
+        }
+        watchdog = wd
+        handler.postDelayed(wd, 75000)
+
         thread {
             var ok = false
             var reply = ""
             try {
                 var rounds = 0
-                while (rounds < 6) {
+                while (rounds < 6 && id == reqId) {
                     rounds++
                     val body = JSONObject()
                         .put("system_instruction", JSONObject()
                             .put("parts", JSONArray().put(JSONObject().put("text", systemNow()))))
-                        .put("contents", history)
+                        .put("contents", convo)
                         .put("tools", toolDecls)
                         .put("generationConfig", JSONObject().put("temperature", 0.8))
                     val c = URL("https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent")
                         .openConnection() as HttpURLConnection
+                    activeConn = c
+                    c.connectTimeout = 15000
+                    c.readTimeout = 45000
                     c.requestMethod = "POST"
                     c.setRequestProperty("Content-Type", "application/json")
                     c.setRequestProperty("x-goog-api-key", key)
                     c.doOutput = true
                     c.outputStream.use { it.write(body.toString().toByteArray()) }
                     val code = c.responseCode
-                    val raw = (if (code in 200..299) c.inputStream else c.errorStream).bufferedReader().readText()
+                    val raw = (if (code in 200..299) c.inputStream else c.errorStream)
+                        ?.bufferedReader()?.readText() ?: ""
                     if (code !in 200..299) {
-                        reply = "Error $code: $raw"
+                        reply = friendlyError(code, raw)
                         break
                     }
                     val content = JSONObject(raw).getJSONArray("candidates").getJSONObject(0).getJSONObject("content")
-                    history.put(content)
+                    convo.put(content)
                     val parts = content.optJSONArray("parts") ?: JSONArray()
                     val results = JSONArray()
                     val sb = StringBuilder()
@@ -586,21 +628,31 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         if (!ok) reply = "No obtuve respuesta."
                         break
                     }
-                    history.put(JSONObject().put("role", "user").put("parts", results))
+                    convo.put(JSONObject().put("role", "user").put("parts", results))
                 }
                 if (!ok && reply.isEmpty()) reply = "No logré completar la acción."
-            } catch (e: Exception) {
+            } catch (e: java.net.SocketTimeoutException) {
+                ok = false
+                reply = "Gemini tardó demasiado en responder. Inténtelo de nuevo."
+            } catch (e: java.net.UnknownHostException) {
+                ok = false
+                reply = "No hay conexión a internet."
+            } catch (e: Throwable) {
                 ok = false
                 reply = "Error: ${e.message}"
             }
             runOnUiThread {
+                if (id != reqId) return@runOnUiThread
+                reqId++
+                handler.removeCallbacks(wd)
                 setState(0)
                 if (ok) {
+                    while (history.length() > 0) history.remove(0)
+                    for (i in 0 until convo.length()) history.put(convo.get(i))
                     if (voiceOn) {
                         tts.speak(reply.replace("*", "").replace("#", ""), TextToSpeech.QUEUE_FLUSH, null, "arthur")
                     }
                 } else {
-                    while (history.length() > base) history.remove(history.length() - 1)
                     phone.pending = null
                 }
                 addBubble(reply, false)
